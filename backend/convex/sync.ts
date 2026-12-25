@@ -18,6 +18,27 @@ const lkey = (a: any) => (typeof a.i === "string" && a.i) ? `i:${a.i}` : `${a.pi
 const kkey = (a: any) => (typeof a.i === "string" && a.i) ? `i:${a.i}` : `${a.kid}|${a.d}|${a.r}`;
 const validTime = (n: any) => Number.isFinite(n) && n >= 0 ? n : 0;
 
+// Recover the only order available in a legacy log before combining devices.
+// An untimed first entry has implicit rank 1. Real millisecond times sort later.
+function orderAttempts(entries: any[]) {
+  const counts = new Map<string, number>();
+  return entries.map((entry) => {
+    if (Number.isSafeInteger(entry.t) && entry.t > 0 && entry.t <= 8_640_000_000_000_000) return entry;
+    const group = JSON.stringify([entry.d, entry.pid ?? entry.kid]);
+    const rank = (counts.get(group) || 0) + 1;
+    counts.set(group, rank);
+    return rank === 1 && entry.t === undefined ? entry : { ...entry, t: rank };
+  });
+}
+function compareAttempts(a: any, b: any, key: (entry: any) => string) {
+  const x = a.pid ?? a.kid, y = b.pid ?? b.kid;
+  if (a.d !== b.d) return a.d < b.d ? -1 : 1;
+  if (x !== y) return x < y ? -1 : 1;
+  const delta = (validTime(a.t) || 1) - (validTime(b.t) || 1);
+  if (delta) return delta;
+  const left = key(a), right = key(b);
+  return left < right ? -1 : left > right ? 1 : 0;
+}
 function normalizePrefTs(st: any) {
   const legacy = validTime(st.prefT);
   const raw = st.prefTs && typeof st.prefTs === "object" ? st.prefTs : {};
@@ -31,7 +52,7 @@ function normalizePrefTs(st: any) {
 
 export function migrateState(input: any) {
   const st = input && typeof input === "object" ? { ...input } : {};
-  if (!Array.isArray(st.log)) st.log = [];
+  st.log = orderAttempts(Array.isArray(st.log) ? st.log : []);
   st.dismissed = [...new Set((Array.isArray(st.dismissed) ? st.dismissed : [])
     .filter((id: any) => Number.isInteger(id) && id >= 1 && id <= 250))]
     .sort((a: any, b: any) => a - b);
@@ -39,7 +60,7 @@ export function migrateState(input: any) {
   if (![49, 75, 150, 250].includes(st.tier)) st.tier = 150;
   if (st.linkPref !== "nc" && st.linkPref !== "lc") st.linkPref = "nc";
   if (!Array.isArray(st.katas)) st.katas = [];
-  if (!Array.isArray(st.klog)) st.klog = [];
+  st.klog = orderAttempts(Array.isArray(st.klog) ? st.klog : []);
   if (!Number.isFinite(st.nextKataId)) {
     st.nextKataId = 1 + st.katas.reduce((m: number, k: any) => Math.max(m, k.id || 0), 0);
   }
@@ -77,18 +98,16 @@ export function mergeStates(a: any, b: any) {
     for (const entry of [...(x || []), ...(y || [])]) {
       const key = keyFn(entry);
       if (dead.has(key)) continue;
+      // Freeze implicit ranks so independent first attempts stay tied on replay.
       const prev = out.get(key);
-      const richer = (entry.n || "").length - (prev?.n || "").length;
-      if (!prev || richer > 0 || (richer === 0 && canonical(entry) > canonical(prev))) {
-        out.set(key, entry);
-      }
+      if (!prev) { out.set(key, entry.t ? entry : { ...entry, t: 1 }); continue; }
+      // Keep the strongest ordering evidence even if the other copy has richer notes.
+      const t = Math.max(prev.t, entry.t || 1);
+      const left = { ...prev, t }, right = { ...entry, t };
+      const richer = (right.n || "").length - (left.n || "").length;
+      out.set(key, richer > 0 || (richer === 0 && canonical(right) > canonical(left)) ? right : left);
     }
-    return [...out.values()].sort((m, n) => {
-      const mid = m.pid ?? m.kid;
-      const nid = n.pid ?? n.kid;
-      return m.d < n.d ? -1 : m.d > n.d ? 1 :
-        mid < nid ? -1 : mid > nid ? 1 : keyFn(m).localeCompare(keyFn(n));
-    });
+    return [...out.values()].sort((a, b) => compareAttempts(a, b, keyFn));
   };
 
   const katas = new Map<any, any>();
@@ -161,7 +180,9 @@ export const push = mutation({
     // this a device still holding a rotated key would recreate it as an empty state
     // and report healthy sync while writing somewhere nobody reads.
     if (row?.revoked) throw new ConvexError({ code: "revoked" });
-    const merged = row ? mergeStates(row.state, args.state) : migrateState(args.state);
+    // Canonicalize the first push too. An empty peer would vote for default
+    // preferences when the incoming legacy preferences have no timestamps.
+    const merged = mergeStates(row ? row.state : args.state, args.state);
     if (row) {
       await ctx.db.patch(row._id, { state: merged, updated: Date.now() });
     } else {

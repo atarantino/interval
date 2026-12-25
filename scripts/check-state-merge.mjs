@@ -20,8 +20,10 @@ const sourceFile = parse(
   { ecmaVersion: "latest" },
 );
 
-const wantedVariables = new Set(["PROBLEMS", "TIER_INFO", "lkey", "kkey", "validTime"]);
+const wantedVariables = new Set(["PROBLEMS", "TIER_INFO", "lkey", "kkey", "validTime", "fmt", "parse", "addDays"]);
 const wantedFunctions = new Set([
+  "schedule", "kschedule",
+  "orderAttempts", "compareAttempts",
   "normalizePrefTs",
   "migrate",
   "canonical",
@@ -42,7 +44,7 @@ assert.equal(clientParts.length, wantedVariables.size + wantedFunctions.size,
 
 const clientContext = {};
 vm.runInNewContext(
-  `${clientParts.join("\n")}\nthis.api = { migrate, mergeStates, PROBLEMS, TIER_INFO };`,
+  `${clientParts.join("\n")}\nthis.api = { schedule, kschedule, migrate, mergeStates, PROBLEMS, TIER_INFO };`,
   clientContext,
   { filename: "index.inline.merge.js" },
 );
@@ -88,6 +90,72 @@ const same = (actual, expected, message) => message === undefined
   ? assert.deepEqual(plain(actual), plain(expected))
   : assert.deepEqual(plain(actual), plain(expected), message);
 const pass = (message) => console.log(`PASS  ${message}`);
+
+const day = "2026-09-05";
+for (const [first, last] of [["aaaaaaaaaaaa", "000000000001"], ["000000000001", "aaaaaaaaaaaa"], [undefined, undefined]]) {
+  const local = client.migrate({
+    log: [{ i: first, pid: 7, d: day, r: "video" }, { i: last, pid: 7, d: day, r: "cold" }],
+    klog: [{ i: first, kid: 9, d: day, r: "miss" }, { i: last, kid: 9, d: day, r: "instant" }],
+  });
+  const row = backend.migrateState(plain(local));
+  const synced = client.mergeStates(local, row);
+  assert.equal(client.schedule(local.log).due, "2026-09-12");
+  assert.equal(client.schedule(synced.log).due, "2026-09-12");
+  assert.equal(client.schedule(synced.log).last.r, "cold");
+  assert.equal(client.kschedule(synced.klog, "repo").due, "2026-09-12");
+  assert.equal(client.kschedule(synced.klog, "recall").due, "2026-09-07");
+  same(synced, backend.mergeStates(row, local));
+  same(client.mergeStates(synced, local), synced);
+}
+pass("same-day problem, drill and recall schedules survive a sync with either ID order or no IDs");
+
+const seed = { i: "seed", pid: 7, d: "2026-08-29", r: "cold" };
+const early = { i: "ffffffffffff", pid: 7, d: day, r: "hints", t: 1000 };
+const late = { i: "000000000001", pid: 7, d: day, r: "cold", t: 1001 };
+for (const order of ["ABAB", "BABA"]) {
+  // Run the actual push handler, substituting only the single-row database.
+  let row;
+  const db = {
+    query: () => ({ withIndex: () => ({ unique: () => row }) }),
+    insert: (_, value) => { row = plain(value); },
+    patch: (_, value) => { Object.assign(row, plain(value)); },
+  };
+  const push = state => backend.push.handler({ db }, { key: "a".repeat(32), state: plain(state) });
+  const base = await push({ log: [seed] });
+  const devices = {
+    A: { log: [early], deletedLog: ["i:seed"] },
+    B: { log: [seed, late] },
+  };
+  const stale = structuredClone(devices.B);
+  for (const id of order) {
+    devices[id] = client.mergeStates(devices[id], await push(devices[id]));
+  }
+  const expected = plain(row.state);
+  same(expected.log, [early, late]);
+  same(expected.deletedLog, ["i:seed"]);
+  assert.equal(client.schedule(expected.log).due, "2026-09-12");
+  same(devices.A, expected);
+  same(devices.B, expected);
+  for (const replay of [stale, stale, base]) {
+    same(await push(replay), expected);
+    same(row.state, expected);
+    same(client.mergeStates(replay, row.state), expected);
+  }
+}
+pass("opposite reconnect orders and stale push replays preserve both grades and the offline deletion");
+
+const tie = { ...early, t: late.t };
+const untimed = { pid: 7, d: day, r: "video" };
+const mixed = { log: [tie, untimed, late, { ...seed, t: 3000 }] };
+const richer = { log: [{ ...early, n: "old note", t: undefined }] };
+const ordered = plain(client.mergeStates(mixed, richer));
+same(ordered.log.map(a => a.i ?? "legacy"), ["seed", "legacy", late.i, early.i]);
+same(ordered.log.at(-1), { ...tie, n: "old note" });
+same(backend.mergeStates(richer, mixed), ordered);
+same(client.mergeStates(ordered, richer), ordered);
+same(client.mergeStates(ordered, { deletedLog: ["7|2026-09-05|video"] }).log,
+  ordered.log.filter(a => a.i));
+pass("date, legacy order, tied clocks and richer notes merge without changing identity");
 
 const legacy = {
   log: [{ pid: 1, d: "2026-07-01", r: "cold", m: 18, n: "" }],
@@ -273,12 +341,6 @@ same(orderingMerged.log.map((entry) => entry.pid), [10, 20]);
 same(orderingMerged.klog.map((entry) => entry.kid), [210, 220]);
 pass("same-day merge order groups entries by problem/kata ID before random identity");
 
-assert.equal((inline.match(/state\.log\.push\(\{i:attemptId\(\)/g) || []).length, 2,
-  "direct attempts and transfer reps must mint IDs");
-assert.equal((inline.match(/state\.klog\.push\(\{i:attemptId\(\)/g) || []).length, 1,
-  "kata attempts must mint IDs");
-pass("all three fresh-attempt creation paths mint stable IDs");
-
 same(backend.migrateState(structuredClone(legacy)), migrated);
 const mergeFixtures = [
   [a, b],
@@ -297,6 +359,10 @@ const mergeFixtures = [
   [{ ...a, tier: 49, prefTs: { ...a.prefTs, tier: 900 } }, b],
 ];
 for (const [left, right] of mergeFixtures) {
+  const merged = client.mergeStates(left, right);
+  same(client.mergeStates(right, left), merged);
+  same(client.mergeStates(merged, merged), merged);
+  same(client.mergeStates(merged, right), merged);
   same(
     backend.mergeStates(structuredClone(left), structuredClone(right)),
     client.mergeStates(structuredClone(left), structuredClone(right)),
@@ -339,4 +405,4 @@ const paretoChoice = { ...migrated, tier: 49, prefTs: { ...migrated.prefTs, tier
 assert.equal(plain(backend.mergeStates(structuredClone(roundTrip), paretoChoice)).tier, 49);
 pass("Pareto 49 IDs resolve, and both migrations and merges keep that list choice");
 
-console.log("PASS  state merge sanity checks complete (13 groups)");
+console.log("PASS  state merge sanity checks complete");

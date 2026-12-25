@@ -186,3 +186,24 @@ test('Today switches the study list, offers the next list when one runs out, and
   await expect(page.locator('.gate')).toHaveCount(0);
   await expect(page.locator('.newlist .card[data-pid]').first()).toBeVisible();
 });
+
+test('switching lists keeps due reviews in order, including outside problems', async ({ page }) => {
+  await page.clock.setFixedTime(new Date('2026-09-05T19:00:00Z'));
+  await page.goto('/');
+  const log = [
+    { i: 'outside', pid: 6, d: '2026-08-01', r: 'cold' },
+    { i: 'inside', pid: 1, d: '2026-08-02', r: 'cold' },
+  ];
+  await page.evaluate(log => { state.log = log; save(); render(); }, log);
+  async function checkReviews() {
+    await expect(page.locator('h2').filter({ hasText: 'Reviews due' }).locator('.badge')).toHaveText('2');
+    expect(await page.locator('#view > .card[data-pid]').evaluateAll(cards => cards.map(c => c.dataset.pid)))
+      .toEqual(['6', '1']);
+    expect((await readState(page)).log).toEqual(log);
+  }
+  await checkReviews();
+  await page.locator('[data-listpick]').click();
+  await page.locator('.listpick [data-tier="49"]').click();
+  expect((await readState(page)).tier).toBe(49);
+  await checkReviews();
+});

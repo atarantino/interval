@@ -585,6 +585,27 @@ let state = null;
 const lkey = (a) => (typeof a.i === "string" && a.i) ? `i:${a.i}` : `${a.pid}|${a.d}|${a.r}`;
 const kkey = (a) => (typeof a.i === "string" && a.i) ? `i:${a.i}` : `${a.kid}|${a.d}|${a.r}`;
 const validTime = n => Number.isFinite(n) && n>=0 ? n : 0;
+// Recover the only order available in a legacy log before combining devices.
+// An untimed first entry has implicit rank 1. Real millisecond times sort later.
+function orderAttempts(entries){
+  const counts = new Map();
+  return entries.map(entry=>{
+    if(Number.isSafeInteger(entry.t) && entry.t > 0) return entry;
+    const group = JSON.stringify([entry.d, entry.pid ?? entry.kid]);
+    const rank = (counts.get(group) || 0) + 1;
+    counts.set(group, rank);
+    return rank === 1 && entry.t === undefined ? entry : {...entry, t:rank};
+  });
+}
+function compareAttempts(a,b,key){
+  const x = a.pid ?? a.kid, y = b.pid ?? b.kid;
+  if(a.d !== b.d) return a.d < b.d ? -1 : 1;
+  if(x !== y) return x < y ? -1 : 1;
+  const delta = (validTime(a.t) || 1) - (validTime(b.t) || 1);
+  if(delta) return delta;
+  const left = key(a), right = key(b);
+  return left < right ? -1 : left > right ? 1 : 0;
+}
 function normalizePrefTs(st){
   const legacy = validTime(st.prefT);
   const raw = st.prefTs && typeof st.prefTs==='object' ? st.prefTs : {};
@@ -599,14 +620,14 @@ function normalizePrefTs(st){
 }
 function migrate(st){
   if(!st || typeof st!=='object') st = {};
-  if(!Array.isArray(st.log)) st.log = [];
+  st.log = orderAttempts(Array.isArray(st.log) ? st.log : []);
   st.dismissed = [...new Set((Array.isArray(st.dismissed)?st.dismissed:[])
     .filter(id=>Number.isInteger(id) && id>=1 && id<=PROBLEMS.length))].sort((a,b)=>a-b);
   if(!Number.isInteger(st.newPerDay) || st.newPerDay<1 || st.newPerDay>20) st.newPerDay = 2;
   if(![49,75,150,250].includes(st.tier)) st.tier = 150;
   if(st.linkPref!=='nc' && st.linkPref!=='lc') st.linkPref = 'nc';
   if(!Array.isArray(st.katas)) st.katas = [];
-  if(!Array.isArray(st.klog)) st.klog = [];
+  st.klog = orderAttempts(Array.isArray(st.klog) ? st.klog : []);
   if(!Number.isFinite(st.nextKataId)) st.nextKataId = 1 + st.katas.reduce((m,k)=>Math.max(m,k.id||0),0);
   // sync bookkeeping: tombstones let deletions survive a merge instead of being
   // resurrected by the other device's copy. Each preference is its own LWW register,
@@ -636,6 +657,14 @@ function genId(){
 function attemptId(){
   const b = new Uint8Array(6); crypto.getRandomValues(b);
   return [...b].map(x=>x.toString(16).padStart(2,'0')).join('');
+}
+// A fixed or backwards clock must still put a new grade after all observed grades.
+function nextAttemptTime(){
+  let t = Date.now();
+  for(const entries of [state.log, state.klog]){
+    for(const a of entries) t = Math.max(t, validTime(a.t) + 1);
+  }
+  return t;
 }
 function load(){
   try{ const raw = localStorage.getItem(LS_KEY); if(raw){ state = migrate(JSON.parse(raw)); return; } }catch(e){}
@@ -695,16 +724,18 @@ function mergeStates(a,b){
   const deadKata = new Set([...(a.kataTombs||[]), ...(b.kataTombs||[])]);
   const unionBy=(x,y,keyFn,dead)=>{
     const out=new Map();
-    for(const e of [...(x||[]), ...(y||[])]){
-      const k=keyFn(e); if(dead.has(k)) continue;
-      const prev=out.get(k);
-      const richer=(e.n||'').length-(prev?.n||'').length;
-      if(!prev || richer>0 || (richer===0 && canonical(e)>canonical(prev))) out.set(k,e);
+    for(const entry of [...(x||[]), ...(y||[])]){
+      const key=keyFn(entry); if(dead.has(key)) continue;
+      // Freeze implicit ranks so independent first attempts stay tied on replay.
+      const prev = out.get(key);
+      if(!prev){ out.set(key, entry.t ? entry : {...entry, t:1}); continue; }
+      // Keep the strongest ordering evidence even if the other copy has richer notes.
+      const t = Math.max(prev.t, entry.t || 1);
+      const left = {...prev, t}, right = {...entry, t};
+      const richer = (right.n || '').length - (left.n || '').length;
+      out.set(key, richer > 0 || (richer === 0 && canonical(right) > canonical(left)) ? right : left);
     }
-    return [...out.values()].sort((m,n)=>{
-      const mid=m.pid??m.kid, nid=n.pid??n.kid;
-      return m.d<n.d?-1:m.d>n.d?1:mid<nid?-1:mid>nid?1:keyFn(m).localeCompare(keyFn(n));
-    });
+    return [...out.values()].sort((a,b)=>compareAttempts(a,b,keyFn));
   };
   const katas=new Map();
   for(const k of [...(a.katas||[]), ...(b.katas||[])]){
@@ -936,7 +967,7 @@ function coldLadder(steps){
   }
   return gaps;
 }
-function attemptsFor(pid){ return state.log.filter(a=>a.pid===pid).sort((a,b)=>a.d<b.d?-1:1); }
+function attemptsFor(pid){ return state.log.filter(a=>a.pid===pid).sort((a,b)=>compareAttempts(a,b,lkey)); }
 function pstate(p){
   const at = attemptsFor(p.id);
   if(!at.length) return {status:'new', n:0, due:null, interval:0, ease:2.5, last:null};
@@ -1043,7 +1074,7 @@ const langLabel = id => (KLANGS.find(l=>l.id===id)||{label:id}).label;
 const canRun = id => !!(KLANGS.find(l=>l.id===id)||{}).run;
 
 function kataById(kid){ return state.katas.find(k=>k.id===kid); }
-function kAttempts(kid){ return state.klog.filter(a=>a.kid===kid).sort((a,b)=>a.d<b.d?-1:1); }
+function kAttempts(kid){ return state.klog.filter(a=>a.kid===kid).sort((a,b)=>compareAttempts(a,b,kkey)); }
 const isDrill = k => k?.kind==='repo';
 const trackKatas = track => state.katas.filter(k=>track==='drills' ? isDrill(k) : !isDrill(k));
 /* A recall item with no answer yet is a capture, not a card — it stays out of the queue
@@ -2216,7 +2247,7 @@ view.addEventListener('click', e=>{
   const kres = e.target.closest('[data-kres]');
   if(kres){
     const [kid,r] = kres.dataset.kres.split('|'); const id=Number(kid);
-    state.klog.push({i:attemptId(), kid:id, d:todayStr(), r});
+    state.klog.push({i:attemptId(), t:nextAttemptTime(), kid:id, d:todayStr(), r});
     kataOpen.delete(id); kataRevealed.delete(id); kataDraft.delete(id); kataOut.delete(id); kataRuns.delete(id);
     save();
     const s = kstate(kataById(id));
@@ -2311,7 +2342,7 @@ view.addEventListener('click', e=>{
     const r = sel.dataset.res;
     const m = Number(form.querySelector('[data-mins]').value)||null;
     const n = form.querySelector('[data-notes]').value.trim();
-    state.log.push({i:attemptId(), pid, d:todayStr(), r, m, n});
+    state.log.push({i:attemptId(), t:nextAttemptTime(), pid, d:todayStr(), r, m, n});
 
     // Transfer rep: solving an unseen sibling cold also advances the problem it stood in for.
     const xfer = form.querySelector('[data-xfer]');
@@ -2319,7 +2350,7 @@ view.addEventListener('click', e=>{
     let xferName = null;
     if(xfer && xfer.checked && originPid){
       const origin = PROBLEMS.find(q=>q.id===originPid);
-      state.log.push({i:attemptId(), pid:originPid, d:todayStr(), r, m:null, n:`Transfer rep — ${RLABEL[r].toLowerCase()} on ${PROBLEMS.find(q=>q.id===pid).name}`});
+      state.log.push({i:attemptId(), t:nextAttemptTime(), pid:originPid, d:todayStr(), r, m:null, n:`Transfer rep — ${RLABEL[r].toLowerCase()} on ${PROBLEMS.find(q=>q.id===pid).name}`});
       pendingTransfer.delete(pid); openTransfers.delete(originPid);
       xferName = origin.name;
     }

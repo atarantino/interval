@@ -16,9 +16,10 @@ vm.runInNewContext(parts.map(s => inline.slice(s.start, s.end)).join('\n') + '\n
 
 test('same-day video then cold keeps its schedule through reload and sync', async ({ page, context }) => {
   const app = await startDevServer({ syncUrl: 'http://127.0.0.1:1/sync' });
-  let remote = {};
+  let remote;
   await context.route('**/sync', async route => {
-    remote = JSON.parse(JSON.stringify(sandbox.merge(remote, route.request().postDataJSON().state)));
+    const { state } = route.request().postDataJSON();
+    remote = JSON.parse(JSON.stringify(sandbox.merge(remote ?? state, state)));
     await route.fulfill({ json: { state: remote } });
   });
   try {
@@ -71,7 +72,7 @@ test('two devices converge after offline edits and preserve deletions', async ({
   async function transport(route) {
     if (offline) return route.abort();
     const body = route.request().postDataJSON();
-    const merged = sandbox.merge(remote.get(body.key) || {}, body.state);
+    const merged = sandbox.merge(remote.get(body.key) ?? body.state, body.state);
     remote.set(body.key, JSON.parse(JSON.stringify(merged)));
     await route.fulfill({ json: { state: merged } });
   }

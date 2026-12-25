@@ -77,7 +77,10 @@ test('a clock at the epoch still advances past missing or invalid times', async 
   await page.goto('/');
   expect(await page.evaluate(() => {
     const first = nextAttemptTime();
-    state = migrate({ log: [{ pid: 1, d: todayStr(), r: 'cold', t: Number.MAX_SAFE_INTEGER }] });
-    return [first, nextAttemptTime()];
-  })).toEqual([1, 2]);
+    const entry = { pid: 1, d: todayStr(), r: 'cold' };
+    state = migrate({ log: [entry] });
+    const untimed = nextAttemptTime();
+    state = migrate({ log: [{ ...entry, t: Number.MAX_SAFE_INTEGER }] });
+    return [first, untimed, nextAttemptTime()];
+  })).toEqual([1, 2, 2]);
 });

@@ -590,7 +590,7 @@ const validTime = n => Number.isFinite(n) && n>=0 ? n : 0;
 function orderAttempts(entries){
   const counts = new Map();
   return entries.map(entry=>{
-    if(Number.isSafeInteger(entry.t) && entry.t > 0) return entry;
+    if(Number.isSafeInteger(entry.t) && entry.t > 0 && entry.t <= 8_640_000_000_000_000) return entry;
     const group = JSON.stringify([entry.d, entry.pid ?? entry.kid]);
     const rank = (counts.get(group) || 0) + 1;
     counts.set(group, rank);
@@ -660,9 +660,9 @@ function attemptId(){
 }
 // A fixed or backwards clock must still put a new grade after all observed grades.
 function nextAttemptTime(){
-  let t = Date.now();
+  let t = Math.max(1, Date.now());
   for(const entries of [state.log, state.klog]){
-    for(const a of entries) t = Math.max(t, validTime(a.t) + 1);
+    for(const a of entries) t = Math.max(t, (validTime(a.t) || 1) + 1);
   }
   return t;
 }

@@ -52,6 +52,8 @@ test('transfer logging timestamps both new attempts without rewriting legacy his
   expect(credited.i).not.toBe(direct.i);
   await page.reload();
   expect((await readState(page)).log).toEqual(logged);
+  expect(await page.evaluate(() => pstate({ id: 1 })))
+    .toMatchObject({ n: 4, interval: 120, due: '2027-01-03', last: credited });
 });
 
 test('unsorted histories and a clock rollback respect observed grades in both logs', async ({ page }) => {
@@ -68,4 +70,14 @@ test('unsorted histories and a clock rollback respect observed grades in both lo
   expect(await page.evaluate(() => [
     pstate({ id: 1 }).due, kstate({ id: 5, kind: 'repo' }).due, nextAttemptTime(),
   ])).toEqual(['2026-09-12', '2026-09-12', observed + 1]);
+});
+
+test('a clock at the epoch still advances past missing or invalid times', async ({ page }) => {
+  await page.clock.setFixedTime(new Date(0));
+  await page.goto('/');
+  expect(await page.evaluate(() => {
+    const first = nextAttemptTime();
+    state = migrate({ log: [{ pid: 1, d: todayStr(), r: 'cold', t: Number.MAX_SAFE_INTEGER }] });
+    return [first, nextAttemptTime()];
+  })).toEqual([1, 2]);
 });

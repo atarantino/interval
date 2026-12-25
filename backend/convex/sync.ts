@@ -23,7 +23,7 @@ const validTime = (n: any) => Number.isFinite(n) && n >= 0 ? n : 0;
 function orderAttempts(entries: any[]) {
   const counts = new Map<string, number>();
   return entries.map((entry) => {
-    if (Number.isSafeInteger(entry.t) && entry.t > 0) return entry;
+    if (Number.isSafeInteger(entry.t) && entry.t > 0 && entry.t <= 8_640_000_000_000_000) return entry;
     const group = JSON.stringify([entry.d, entry.pid ?? entry.kid]);
     const rank = (counts.get(group) || 0) + 1;
     counts.set(group, rank);
@@ -180,7 +180,9 @@ export const push = mutation({
     // this a device still holding a rotated key would recreate it as an empty state
     // and report healthy sync while writing somewhere nobody reads.
     if (row?.revoked) throw new ConvexError({ code: "revoked" });
-    const merged = row ? mergeStates(row.state, args.state) : migrateState(args.state);
+    // Canonicalize the first push too. An empty peer would vote for default
+    // preferences when the incoming legacy preferences have no timestamps.
+    const merged = mergeStates(row ? row.state : args.state, args.state);
     if (row) {
       await ctx.db.patch(row._id, { state: merged, updated: Date.now() });
     } else {

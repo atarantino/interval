@@ -112,7 +112,7 @@ pass("same-day problem, drill and recall schedules survive a sync with either ID
 const seed = { i: "seed", pid: 7, d: "2026-08-29", r: "cold" };
 const early = { i: "ffffffffffff", pid: 7, d: day, r: "hints", t: 1000 };
 const late = { i: "000000000001", pid: 7, d: day, r: "cold", t: 1001 };
-for (const order of ["ABAB", "BABA"]) {
+function mockServer() {
   // Run the actual push handler, substituting only the single-row database.
   let row;
   const db = {
@@ -120,7 +120,33 @@ for (const order of ["ABAB", "BABA"]) {
     insert: (_, value) => { row = plain(value); },
     patch: (_, value) => { Object.assign(row, plain(value)); },
   };
-  const push = state => backend.push.handler({ db }, { key: "a".repeat(32), state: plain(state) });
+  return {
+    push: state => backend.push.handler({ db }, { key: "a".repeat(32), state: plain(state) }),
+    get state() { return row.state; },
+  };
+}
+
+{
+  const server = mockServer();
+  const snapshot = {
+    log: [late, early, early, seed], deletedLog: ["i:seed"],
+    klog: [{ kid: 8, d: day, r: "instant" }], newPerDay: 1, linkPref: "lc",
+  };
+  const first = await server.push(snapshot);
+  same(first.log, [early, late]);
+  same(first.klog, [{ ...snapshot.klog[0], t: 1 }]);
+  assert.equal(first.newPerDay, 1);
+  assert.equal(first.linkPref, "lc");
+  same(server.state, first);
+  same(client.mergeStates(snapshot, first), first);
+  same(await server.push(snapshot), first);
+  same(server.state, first);
+}
+pass("first push orders, deduplicates and applies deletions without overriding untimed preferences");
+
+for (const order of ["ABAB", "BABA"]) {
+  const server = mockServer();
+  const { push } = server;
   const base = await push({ log: [seed] });
   const devices = {
     A: { log: [early], deletedLog: ["i:seed"] },
@@ -130,7 +156,7 @@ for (const order of ["ABAB", "BABA"]) {
   for (const id of order) {
     devices[id] = client.mergeStates(devices[id], await push(devices[id]));
   }
-  const expected = plain(row.state);
+  const expected = plain(server.state);
   same(expected.log, [early, late]);
   same(expected.deletedLog, ["i:seed"]);
   assert.equal(client.schedule(expected.log).due, "2026-09-12");
@@ -138,8 +164,8 @@ for (const order of ["ABAB", "BABA"]) {
   same(devices.B, expected);
   for (const replay of [stale, stale, base]) {
     same(await push(replay), expected);
-    same(row.state, expected);
-    same(client.mergeStates(replay, row.state), expected);
+    same(server.state, expected);
+    same(client.mergeStates(replay, server.state), expected);
   }
 }
 pass("opposite reconnect orders and stale push replays preserve both grades and the offline deletion");
